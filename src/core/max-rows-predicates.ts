@@ -45,6 +45,22 @@ export const pageFillsRowBudget = (
 };
 
 /**
+ * Returns whether collector `maxRows` is omitted or a non-negative integer.
+ *
+ * `undefined` is unlimited and valid. `0` is a valid cap that fetches no pages.
+ *
+ * @param maxRows - Collector-level cap, or `undefined` when unlimited.
+ * @returns `true` when `maxRows` is omitted or an integer greater than or equal to 0.
+ */
+export const isValidMaxRows = (maxRows: number | undefined): boolean => {
+  if (maxRows === undefined) {
+    return true;
+  }
+
+  return Number.isInteger(maxRows) && maxRows >= 0;
+};
+
+/**
  * Returns whether a cumulative row count has reached an optional collector `maxRows` cap.
  *
  * @param collected - Rows already kept (or about to be kept) across pages.

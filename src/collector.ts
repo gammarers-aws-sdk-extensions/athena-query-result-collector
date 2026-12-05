@@ -1,4 +1,4 @@
-import { AthenaClient } from '@aws-sdk/client-athena';
+import { AthenaClient, GetQueryExecutionCommand } from '@aws-sdk/client-athena';
 import {
   AthenaQueryResultPager,
   type AthenaQueryExecutionPager,
@@ -11,9 +11,34 @@ import {
   AthenaQueryResultCollectorError,
   AthenaQueryResultCollectorAbortError,
   AthenaQueryResultCollectorConcurrentUseError,
+  AthenaQueryResultCollectorInvalidMaxRowsError,
+  AthenaQueryResultCollectorInvalidWaitError,
+  AthenaQueryResultCollectorQueryCancelledError,
+  AthenaQueryResultCollectorQueryFailedError,
+  AthenaQueryResultCollectorQueryWaitTimeoutError,
+  AthenaQueryResultCollectorUnexpectedQueryStateError,
 } from './core/errors';
-import { isCollectionTruncated, isMaxRowsReached, pageFillsRowBudget, remainingRowBudget } from './core/max-rows-predicates';
+import {
+  isCollectionTruncated,
+  isMaxRowsReached,
+  isValidMaxRows,
+  pageFillsRowBudget,
+  remainingRowBudget,
+} from './core/max-rows-predicates';
 import { hasMorePages } from './core/page-predicates';
+import {
+  isQueryCancelled,
+  isQueryFailed,
+  isQueryInProgress,
+  isQuerySucceeded,
+  isValidWaitIntervalMs,
+  isValidWaitTimeoutMs,
+  isWaitTimedOut,
+  remainingWaitMs,
+} from './core/query-execution-predicates';
+
+const DEFAULT_QUERY_WAIT_TIMEOUT_MS = 600_000;
+const DEFAULT_QUERY_WAIT_INTERVAL_MS = 1_000;
 
 /**
  * Whether a page handled by `collect` / `collectWith` left unread rows.
@@ -36,7 +61,7 @@ export enum CollectionTruncation {
  *
  * Transient API failures (throttling, 5xx, network errors) are retried by the injected
  * {@link AthenaClient} (for example `maxAttempts`). This collector does not add an
- * application-level retry loop on top of `GetQueryResults`.
+ * application-level retry loop on top of `GetQueryExecution` or `GetQueryResults`.
  */
 export interface CollectorOptions extends PagerOptions {
   /**
@@ -47,6 +72,13 @@ export interface CollectorOptions extends PagerOptions {
    * and {@link AthenaQueryResultCollector.processBatches}.
    * It is **not** the pager/parser `maxRows` option, which limits rows inside a single Athena
    * `ResultSet` (one page).
+   *
+   * Must be a non-negative integer when set. `0` fetches no pages.
+   * {@link AthenaQueryResultCollector.collect} and {@link AthenaQueryResultCollector.collectWith}
+   * then return no rows, `pageCount` `0`, and `truncated: true`.
+   * {@link AthenaQueryResultCollector.stream} finishes without yielding and returns
+   * {@link CollectionCompletion} with `truncated: true` and `pageCount` `0`.
+   * {@link AthenaQueryResultCollector.processBatches} does not call the batch processor and returns the same completion.
    *
    * @defaultValue Unlimited when omitted.
    */
@@ -73,13 +105,42 @@ export interface CollectorOptions extends PagerOptions {
   /**
    * Optional `AbortSignal` to cancel long-running collection, streaming, or batch processing.
    *
-   * When aborted, the collector stops pagination loops and rejects pending page-fetch waits,
+   * When aborted, the collector stops the query-state wait and pagination loops, and rejects
+   * waits for in-flight `GetQueryExecution` and page fetches,
    * then throws {@link AthenaQueryResultCollectorAbortError}
    * (`name === 'AbortError'` for AbortSignal ecosystem compatibility).
    * In-flight HTTP requests are not cancelled unless the underlying pager or AWS SDK client
    * honors the same signal.
    */
   signal?: AbortSignal;
+}
+
+/**
+ * Row-count metadata returned when a collector operation stops.
+ *
+ * Shared by {@link AthenaQueryResultCollector.collect}, {@link AthenaQueryResultCollector.collectWith},
+ * {@link AthenaQueryResultCollector.stream}, and {@link AthenaQueryResultCollector.processBatches}.
+ * `stream` yields rows first and returns this value from the generator.
+ * `for await` does not surface that return value.
+ */
+export interface CollectionCompletion {
+  /**
+   * Rows kept under `maxRows`.
+   * For {@link CollectResult}, this is `rows.length`.
+   */
+  totalRows: number;
+  /**
+   * Number of pages fetched from Athena before stopping.
+   * `0` when `maxRows` is `0`.
+   */
+  pageCount: number;
+  /**
+   * `true` when `maxRows` stopped the operation while unread rows remained:
+   * rows were dropped from the last page, or that page still had a continuation token.
+   * Also `true` when `maxRows` is `0`, because the cap stopped the operation before any page was fetched.
+   * `false` when the result set ended exactly at the cap, or when the cap was not reached.
+   */
+  truncated: boolean;
 }
 
 /**
@@ -91,22 +152,37 @@ export interface CollectorOptions extends PagerOptions {
  *
  * @typeParam T - Row type produced by the collector or custom {@link RowParser}.
  */
-export interface CollectResult<T> {
+export interface CollectResult<T> extends CollectionCompletion {
   /**
    * All collected rows (possibly truncated when `maxRows` is set).
    * This array retains every collected row in memory.
    */
   rows: T[];
-  /** Same as `rows.length`. */
-  totalRows: number;
-  /** Number of pages fetched from Athena before stopping. */
-  pageCount: number;
+}
+
+/**
+ * Per-call settings for waiting until a query execution reaches `SUCCEEDED`.
+ *
+ * Passed to {@link AthenaQueryResultCollector.collect}, {@link AthenaQueryResultCollector.collectWith},
+ * {@link AthenaQueryResultCollector.stream}, and {@link AthenaQueryResultCollector.processBatches}.
+ */
+export interface QueryWaitOptions {
   /**
-   * `true` when `maxRows` stopped collection while unread rows remained:
-   * rows were dropped from the last page, or that page still had a continuation token.
-   * `false` when the result set ended exactly at the cap, or when the cap was not reached.
+   * Maximum time to wait for `SUCCEEDED`, in milliseconds.
+   *
+   * `0` checks `GetQueryExecution` once and times out when the query is still `QUEUED` or `RUNNING`.
+   *
+   * @defaultValue 600000
    */
-  truncated: boolean;
+  waitTimeoutMs?: number;
+  /**
+   * Time between `GetQueryExecution` calls, in milliseconds.
+   *
+   * When less time remains than this interval, the collector waits only for the time that remains.
+   *
+   * @defaultValue 1000
+   */
+  waitIntervalMs?: number;
 }
 
 /**
@@ -116,12 +192,13 @@ export interface CollectResult<T> {
  * Supports full in-memory collection, lazy row streaming, and per-page batch processing,
  * with optional row limits and cancellation via {@link AbortSignal}.
  *
- * Transient `GetQueryResults` failures are retried by the injected {@link AthenaClient}
- * (for example `maxAttempts`). This class does not wrap page fetches in an extra retry loop.
+ * Collection starts by waiting until `GetQueryExecution` reports `SUCCEEDED`.
+ * Transient `GetQueryExecution` and `GetQueryResults` failures are retried by the injected
+ * {@link AthenaClient} (for example `maxAttempts`). This class does not add another retry loop.
  *
  * {@link AthenaQueryResultCollector.stream} and {@link AthenaQueryResultCollector.processBatches}
- * paginate like the pager iterators (`iterateRows`, `iteratePagesWith`) by fetching pages through
- * collector abort checks and error normalization.
+ * paginate like the pager page iterators by fetching pages through
+ * collector abort checks and error normalization. Both return {@link CollectionCompletion}.
  *
  * Memory guidance: {@link AthenaQueryResultCollector.collect} and
  * {@link AthenaQueryResultCollector.collectWith} accumulate every row into an array and may
@@ -140,6 +217,7 @@ export interface CollectResult<T> {
  */
 export class AthenaQueryResultCollector {
 
+  private readonly client: AthenaClient;
   private readonly pager: AthenaQueryResultPager;
   private readonly options: CollectorOptions;
   private readonly signal?: AbortSignal;
@@ -150,9 +228,16 @@ export class AthenaQueryResultCollector {
    *
    * @param client - AWS SDK v3 `AthenaClient` used to fetch query results.
    * @param options - Collection limits, pager settings, and optional abort signal.
+   * @throws {AthenaQueryResultCollectorInvalidMaxRowsError} When `maxRows` is set and is not a non-negative integer.
    * @throws {AthenaQueryResultPagerInvalidMaxResultsError} When `maxResults` is not an integer in `1..1000`.
    */
   constructor(client: AthenaClient, options: CollectorOptions = {}) {
+    const maxRows = options.maxRows;
+    if (maxRows !== undefined && !isValidMaxRows(maxRows)) {
+      throw new AthenaQueryResultCollectorInvalidMaxRowsError(maxRows);
+    }
+
+    this.client = client;
     this.pager = new AthenaQueryResultPager(client, this.toPagerOptions(options));
     this.options = options;
     this.signal = options.signal;
@@ -230,43 +315,33 @@ export class AthenaQueryResultCollector {
   }
 
   /**
-   * Yields rows from {@link AthenaQueryResultCollector.iteratePages} without buffering
-   * the full result set.
-   *
-   * Same shape as {@link AthenaQueryExecutionPager.iterateRows}.
-   *
-   * @typeParam T - Output type produced by `rowParser`.
-   * @param execution - Execution-scoped pager handle from {@link AthenaQueryResultPager.forExecution}.
-   * @param rowParser - Converts each parsed row into `T`.
-   * @yields Successive `T` values in execution order.
-   */
-  private async *iterateRows<T>(
-    execution: AthenaQueryExecutionPager,
-    rowParser: RowParser<T>,
-  ): AsyncGenerator<T> {
-    for await (const page of this.iteratePages(execution, rowParser)) {
-      for (const row of page.rows) {
-        yield row;
-      }
-    }
-  }
-
-  /**
    * Collects all rows as dictionary-shaped {@link ParsedRow} objects into a single in-memory array.
    *
    * Suitable for small-to-moderate results. Large result sets can exhaust process memory (OOM);
    * use {@link AthenaQueryResultCollector.stream}, {@link AthenaQueryResultCollector.processBatches},
    * or pager iterators via {@link AthenaQueryResultCollector.getPager} instead.
    *
+   * When {@link CollectorOptions.maxRows} is `0`, no pages are fetched. The result has no rows,
+   * `pageCount` `0`, and `truncated` `true`. The query is still waited on first.
+   *
    * @param queryExecutionId - Athena query execution identifier.
+   * @param waitOptions - Per-call limit and interval for the `GetQueryExecution` wait.
    * @returns Aggregated rows and collection metadata.
+   * @throws {AthenaQueryResultCollectorInvalidWaitError} When a wait option is not a usable integer.
+   * @throws {AthenaQueryResultCollectorQueryFailedError} When the query state is `FAILED`.
+   * @throws {AthenaQueryResultCollectorQueryCancelledError} When the query state is `CANCELLED`.
+   * @throws {AthenaQueryResultCollectorQueryWaitTimeoutError} When the query is still in progress after the wait.
+   * @throws {AthenaQueryResultCollectorUnexpectedQueryStateError} When the query state is missing or unrecognized.
    * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts (`name === 'AbortError'`).
    * @throws {AthenaQueryResultCollectorConcurrentUseError} When another operation is already in flight.
-   * @throws {Error} When page fetch fails. Intentional `Error` subclasses from the pager or
-   *   parser (for example {@link AthenaQueryResultPagerError}) are rethrown unchanged.
+   * @throws {Error} When `GetQueryExecution` or a page fetch fails. Intentional `Error` subclasses from the
+   *   pager or parser (for example {@link AthenaQueryResultPagerError}) are rethrown unchanged.
    */
-  async collect(queryExecutionId: string): Promise<CollectResult<ParsedRow>> {
-    return this.collectWith(queryExecutionId, (row) => row);
+  async collect(
+    queryExecutionId: string,
+    waitOptions?: QueryWaitOptions,
+  ): Promise<CollectResult<ParsedRow>> {
+    return this.collectWith(queryExecutionId, (row) => row, waitOptions);
   }
 
   /**
@@ -285,19 +360,29 @@ export class AthenaQueryResultCollector {
    * Respects {@link CollectorOptions.maxRows}, invokes {@link CollectorOptions.onPage} after each page
    * (including the page that reaches the cap, with only the kept rows),
    * and honors {@link CollectorOptions.signal} between pages.
+   * When `maxRows` is `0`, no pages are fetched and the result is `truncated` with `pageCount` `0`.
+   * The query is still waited on first, so a failed or cancelled execution throws instead of
+   * returning that empty result.
    *
    * @typeParam T - Output type produced by `rowParser`.
    * @param queryExecutionId - Athena query execution identifier.
    * @param rowParser - Converts each parsed row into `T`.
+   * @param waitOptions - Per-call limit and interval for the `GetQueryExecution` wait.
    * @returns Aggregated transformed rows and collection metadata.
+   * @throws {AthenaQueryResultCollectorInvalidWaitError} When a wait option is not a usable integer.
+   * @throws {AthenaQueryResultCollectorQueryFailedError} When the query state is `FAILED`.
+   * @throws {AthenaQueryResultCollectorQueryCancelledError} When the query state is `CANCELLED`.
+   * @throws {AthenaQueryResultCollectorQueryWaitTimeoutError} When the query is still in progress after the wait.
+   * @throws {AthenaQueryResultCollectorUnexpectedQueryStateError} When the query state is missing or unrecognized.
    * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts (`name === 'AbortError'`).
    * @throws {AthenaQueryResultCollectorConcurrentUseError} When another operation is already in flight.
-   * @throws {Error} When page fetch fails. Intentional `Error` subclasses from the pager or
-   *   parser (for example {@link AthenaQueryResultPagerError}) are rethrown unchanged.
+   * @throws {Error} When `GetQueryExecution` or a page fetch fails. Intentional `Error` subclasses from the
+   *   pager or parser (for example {@link AthenaQueryResultPagerError}) are rethrown unchanged.
    */
   async collectWith<T>(
     queryExecutionId: string,
     rowParser: RowParser<T>,
+    waitOptions?: QueryWaitOptions,
   ): Promise<CollectResult<T>> {
     this.beginOperation('collect');
 
@@ -306,6 +391,17 @@ export class AthenaQueryResultCollector {
     let truncated = false;
 
     try {
+      await this.waitForSucceededQuery(queryExecutionId, waitOptions);
+
+      if (isMaxRowsReached(0, this.options.maxRows)) {
+        return {
+          rows,
+          totalRows: 0,
+          pageCount,
+          truncated: true,
+        };
+      }
+
       const execution = this.pager.forExecution(queryExecutionId);
 
       this.ensureNotAborted();
@@ -359,47 +455,85 @@ export class AthenaQueryResultCollector {
   /**
    * Lazily yields rows one at a time without buffering the full result set in memory.
    *
-   * Paginates like {@link AthenaQueryExecutionPager.iterateRows} via
-   * {@link AthenaQueryResultCollector.iterateRows}, adding
-   * {@link CollectorOptions.maxRows} and {@link CollectorOptions.signal} handling.
+   * Paginates like {@link AthenaQueryExecutionPager.iteratePagesWith} via
+   * {@link AthenaQueryResultCollector.iteratePages}, so the generator can tell a cap stop
+   * from the end of the result set. Adds {@link CollectorOptions.maxRows} and
+   * {@link CollectorOptions.signal} handling.
    *
    * Prefer this over {@link AthenaQueryResultCollector.collect} /
    * {@link AthenaQueryResultCollector.collectWith} when the result set may be large.
    * Only the current page is retained while iterating.
    *
-   * Stops after {@link CollectorOptions.maxRows} rows when set. Checks
-   * {@link CollectorOptions.signal} before each page fetch and before each yielded row.
+   * Stops after {@link CollectorOptions.maxRows} rows when set. When `maxRows` is `0`,
+   * the generator finishes without fetching or yielding and returns a truncated completion.
+   * The query is still waited on first.
+   * Checks {@link CollectorOptions.signal} before each page fetch and before each yielded row.
+   *
+   * `for await` does not surface the completion. Read {@link CollectionCompletion} from
+   * `next()` once `done` is `true`. A caller `return()` keeps the value it passed
+   * and does not receive this completion.
    *
    * @typeParam T - Output type produced by `rowParser`.
    * @param queryExecutionId - Athena query execution identifier.
    * @param rowParser - Converts each parsed row into `T`.
+   * @param waitOptions - Per-call limit and interval for the `GetQueryExecution` wait.
    * @yields Successive `T` values in execution order.
+   * @returns Async generator whose own return value is {@link CollectionCompletion}.
+   * The return value is `undefined` when the caller closes the generator with `return(undefined)`.
+   * @throws {AthenaQueryResultCollectorInvalidWaitError} When a wait option is not a usable integer.
+   * @throws {AthenaQueryResultCollectorQueryFailedError} When the query state is `FAILED`.
+   * @throws {AthenaQueryResultCollectorQueryCancelledError} When the query state is `CANCELLED`.
+   * @throws {AthenaQueryResultCollectorQueryWaitTimeoutError} When the query is still in progress after the wait.
+   * @throws {AthenaQueryResultCollectorUnexpectedQueryStateError} When the query state is missing or unrecognized.
    * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts (`name === 'AbortError'`).
    * @throws {AthenaQueryResultCollectorConcurrentUseError} When another operation is already in flight.
-   * @throws {Error} When page fetch fails. Intentional `Error` subclasses from the pager or
-   *   parser (for example {@link AthenaQueryResultPagerError}) are rethrown unchanged.
+   * @throws {Error} When `GetQueryExecution` or a page fetch fails. Intentional `Error` subclasses from the
+   *   pager or parser (for example {@link AthenaQueryResultPagerError}) are rethrown unchanged.
    */
   async *stream<T>(
     queryExecutionId: string,
     rowParser: RowParser<T>,
-  ): AsyncGenerator<T> {
+    waitOptions?: QueryWaitOptions,
+  ): AsyncGenerator<T, CollectionCompletion | undefined> {
     this.beginOperation('stream');
 
-    let count = 0;
-
     try {
+      await this.waitForSucceededQuery(queryExecutionId, waitOptions);
+
+      if (isMaxRowsReached(0, this.options.maxRows)) {
+        return { totalRows: 0, pageCount: 0, truncated: true };
+      }
+
       const execution = this.pager.forExecution(queryExecutionId);
 
       this.ensureNotAborted();
 
-      for await (const row of this.iterateRows(execution, rowParser)) {
+      let totalRows = 0;
+      let pageCount = 0;
+
+      for await (const page of this.iteratePages(execution, rowParser)) {
         this.ensureNotAborted();
-        if (isMaxRowsReached(count, this.options.maxRows)) {
-          return;
+        pageCount++;
+
+        const remaining = remainingRowBudget(totalRows, this.options.maxRows);
+        const rowsToYield = remaining === undefined ? page.rows : page.rows.slice(0, remaining);
+
+        for (const row of rowsToYield) {
+          this.ensureNotAborted();
+          yield row;
+          totalRows++;
         }
-        yield row;
-        count++;
+
+        if (pageFillsRowBudget(page.rows.length, remaining)) {
+          return {
+            totalRows,
+            pageCount,
+            truncated: isCollectionTruncated(page.rows.length, remaining, page.nextToken),
+          };
+        }
       }
+
+      return { totalRows, pageCount, truncated: false };
     } finally {
       this.endOperation();
     }
@@ -418,44 +552,52 @@ export class AthenaQueryResultCollector {
    *
    * Respects {@link CollectorOptions.maxRows} across pages and checks
    * {@link CollectorOptions.signal} before each fetch and before invoking `batchProcessor`.
+   * When `maxRows` is `0`, no pages are fetched, `batchProcessor` is not called, and the
+   * completion is `truncated` with `pageCount` `0`. The query is still waited on first.
    *
    * @typeParam T - Output type produced by `rowParser`.
    * @param queryExecutionId - Athena query execution identifier.
    * @param rowParser - Converts each parsed row into `T`.
    * @param batchProcessor - Receives the rows for one page and its zero-based index.
-   * @returns Total rows processed and number of pages handled.
+   * @param waitOptions - Per-call limit and interval for the `GetQueryExecution` wait.
+   * @returns {@link CollectionCompletion} for the pages that were processed.
+   * @throws {AthenaQueryResultCollectorInvalidWaitError} When a wait option is not a usable integer.
+   * @throws {AthenaQueryResultCollectorQueryFailedError} When the query state is `FAILED`.
+   * @throws {AthenaQueryResultCollectorQueryCancelledError} When the query state is `CANCELLED`.
+   * @throws {AthenaQueryResultCollectorQueryWaitTimeoutError} When the query is still in progress after the wait.
+   * @throws {AthenaQueryResultCollectorUnexpectedQueryStateError} When the query state is missing or unrecognized.
    * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts (`name === 'AbortError'`).
    * @throws {AthenaQueryResultCollectorConcurrentUseError} When another operation is already in flight.
-   * @throws {Error} When page fetch fails. Intentional `Error` subclasses from the pager or
-   *   parser (for example {@link AthenaQueryResultPagerError}) are rethrown unchanged.
+   * @throws {Error} When `GetQueryExecution` or a page fetch fails. Intentional `Error` subclasses from the
+   *   pager or parser (for example {@link AthenaQueryResultPagerError}) are rethrown unchanged.
    */
   async processBatches<T>(
     queryExecutionId: string,
     rowParser: RowParser<T>,
     batchProcessor: (rows: T[], pageIndex: number) => void | Promise<void>,
-  ): Promise<{ totalRows: number; pageCount: number }> {
+    waitOptions?: QueryWaitOptions,
+  ): Promise<CollectionCompletion> {
     this.beginOperation('processBatches');
 
-    let pageCount = 0;
-    let totalRows = 0;
-
     try {
+      await this.waitForSucceededQuery(queryExecutionId, waitOptions);
+
       if (isMaxRowsReached(0, this.options.maxRows)) {
-        return { totalRows: 0, pageCount: 0 };
+        return { totalRows: 0, pageCount: 0, truncated: true };
       }
 
       const execution = this.pager.forExecution(queryExecutionId);
 
       this.ensureNotAborted();
 
+      let pageCount = 0;
+      let totalRows = 0;
+
       for await (const page of this.iteratePages(execution, rowParser)) {
         this.ensureNotAborted();
 
-        let rowsToProcess = page.rows;
         const remaining = remainingRowBudget(totalRows, this.options.maxRows);
-        if (remaining !== undefined) {
-          rowsToProcess = page.rows.slice(0, remaining);
-        }
+        const rowsToProcess = remaining === undefined ? page.rows : page.rows.slice(0, remaining);
 
         this.ensureNotAborted();
         await batchProcessor(rowsToProcess, pageCount);
@@ -463,15 +605,133 @@ export class AthenaQueryResultCollector {
         pageCount++;
         totalRows += rowsToProcess.length;
 
-        if (isMaxRowsReached(totalRows, this.options.maxRows)) {
-          break;
+        if (pageFillsRowBudget(page.rows.length, remaining)) {
+          return {
+            totalRows,
+            pageCount,
+            truncated: isCollectionTruncated(page.rows.length, remaining, page.nextToken),
+          };
         }
       }
 
-      return { totalRows, pageCount };
+      return { totalRows, pageCount, truncated: false };
     } finally {
       this.endOperation();
     }
+  }
+
+  /**
+   * Waits until `GetQueryExecution` reports `SUCCEEDED`.
+   *
+   * `FAILED` and `CANCELLED` throw with Athena's `StateChangeReason`.
+   * `QUEUED` and `RUNNING` are checked again until {@link QueryWaitOptions.waitTimeoutMs}.
+   * Any other state, including a missing state, throws without further waits.
+   * `GetQueryExecution` errors that are already `Error` instances are rethrown unchanged.
+   *
+   * @param queryExecutionId - Athena query execution identifier.
+   * @param waitOptions - Per-call limit and interval. Omitted fields use the collector defaults.
+   * @throws {AthenaQueryResultCollectorInvalidWaitError} When a wait option is not a usable integer.
+   * @throws {AthenaQueryResultCollectorQueryFailedError} When the query state is `FAILED`.
+   * @throws {AthenaQueryResultCollectorQueryCancelledError} When the query state is `CANCELLED`.
+   * @throws {AthenaQueryResultCollectorQueryWaitTimeoutError} When the query is still in progress after the wait.
+   * @throws {AthenaQueryResultCollectorUnexpectedQueryStateError} When the query state is missing or unrecognized.
+   * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts.
+   * @throws {Error} When `GetQueryExecution` fails with an existing `Error`.
+   */
+  private async waitForSucceededQuery(
+    queryExecutionId: string,
+    waitOptions: QueryWaitOptions | undefined,
+  ): Promise<void> {
+    if (!isValidWaitTimeoutMs(waitOptions?.waitTimeoutMs)) {
+      throw new AthenaQueryResultCollectorInvalidWaitError('waitTimeoutMs');
+    }
+    if (!isValidWaitIntervalMs(waitOptions?.waitIntervalMs)) {
+      throw new AthenaQueryResultCollectorInvalidWaitError('waitIntervalMs');
+    }
+
+    const timeoutMs = waitOptions?.waitTimeoutMs ?? DEFAULT_QUERY_WAIT_TIMEOUT_MS;
+    const intervalMs = waitOptions?.waitIntervalMs ?? DEFAULT_QUERY_WAIT_INTERVAL_MS;
+    const startedAt = Date.now();
+
+    // Each pass returns on SUCCEEDED or throws on a terminal state, an unrecognized state, or timeout.
+    for (;;) {
+      const output = await this.getQueryExecution(queryExecutionId);
+      const state = output.QueryExecution?.Status?.State;
+      const stateChangeReason = output.QueryExecution?.Status?.StateChangeReason;
+
+      if (isQuerySucceeded(state)) {
+        return;
+      }
+      if (isQueryFailed(state)) {
+        throw new AthenaQueryResultCollectorQueryFailedError(queryExecutionId, stateChangeReason);
+      }
+      if (isQueryCancelled(state)) {
+        throw new AthenaQueryResultCollectorQueryCancelledError(queryExecutionId, stateChangeReason);
+      }
+      if (!isQueryInProgress(state)) {
+        throw new AthenaQueryResultCollectorUnexpectedQueryStateError(queryExecutionId, state);
+      }
+
+      const now = Date.now();
+      if (isWaitTimedOut(now, startedAt, timeoutMs)) {
+        throw new AthenaQueryResultCollectorQueryWaitTimeoutError(queryExecutionId, state, timeoutMs);
+      }
+
+      await this.waitForInterval(Math.min(intervalMs, remainingWaitMs(now, startedAt, timeoutMs)));
+    }
+  }
+
+  /**
+   * Loads the current Athena query execution.
+   *
+   * Checks {@link CollectorOptions.signal} before the call and while it is in flight.
+   *
+   * @param queryExecutionId - Athena query execution identifier.
+   * @returns The `GetQueryExecution` response.
+   * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts.
+   * @throws {Error} When the call fails. Existing `Error` instances are rethrown unchanged.
+   */
+  private async getQueryExecution(queryExecutionId: string) {
+    this.ensureNotAborted();
+    try {
+      return await this.raceWithAbort(
+        this.client.send(new GetQueryExecutionCommand({
+          QueryExecutionId: queryExecutionId,
+        })),
+      );
+    } catch (error: unknown) {
+      this.ensureNotAborted();
+      throw this.normalizeError(error);
+    }
+  }
+
+  /**
+   * Waits between `GetQueryExecution` calls and stops early when {@link CollectorOptions.signal} aborts.
+   *
+   * @param ms - Delay in milliseconds.
+   * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts during the delay.
+   */
+  private waitForInterval(ms: number): Promise<void> {
+    const signal = this.signal;
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>;
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(this.createAbortError());
+      };
+
+      timer = setTimeout(() => {
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve();
+      }, ms);
+
+      if (!signal) {
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   /**

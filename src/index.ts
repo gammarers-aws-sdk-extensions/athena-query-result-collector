@@ -2,13 +2,21 @@ export {
   AthenaQueryResultCollector,
   CollectionTruncation,
   type CollectResult,
+  type CollectionCompletion,
   type CollectorOptions,
+  type QueryWaitOptions,
 } from './collector';
 
 export {
   AthenaQueryResultCollectorError,
   AthenaQueryResultCollectorAbortError,
   AthenaQueryResultCollectorConcurrentUseError,
+  AthenaQueryResultCollectorInvalidMaxRowsError,
+  AthenaQueryResultCollectorInvalidWaitError,
+  AthenaQueryResultCollectorQueryCancelledError,
+  AthenaQueryResultCollectorQueryFailedError,
+  AthenaQueryResultCollectorQueryWaitTimeoutError,
+  AthenaQueryResultCollectorUnexpectedQueryStateError,
   type CollectorErrorOptions,
 } from './core/errors';
 
