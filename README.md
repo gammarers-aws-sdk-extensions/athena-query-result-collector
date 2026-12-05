@@ -59,9 +59,7 @@ import { AthenaClient } from '@aws-sdk/client-athena';
 import { AthenaQueryResultCollector } from 'athena-query-result-collector';
 
 // Region comes from the environment / shared config. Configure SDK retries on the client.
-const client = new AthenaClient({
-  maxAttempts: 3,
-});
+const client = new AthenaClient();
 const collector = new AthenaQueryResultCollector(client);
 
 const result = await collector.collect('query-execution-id');
@@ -211,12 +209,10 @@ This library does not add its own retry loop around `GetQueryExecution` or page 
 ```typescript
 import { AthenaClient } from '@aws-sdk/client-athena';
 
-const client = new AthenaClient({
-  maxAttempts: 3, // total attempts per SDK call (SDK default is 3)
-});
+const client = new AthenaClient();
 ```
 
-Omit `region` so the SDK resolves it from the environment (`AWS_REGION` / `AWS_DEFAULT_REGION`), shared config, or the runtime. Omit `retryMode` as well; the SDK default is `'standard'` (set `'adaptive'` only under sustained throttling).
+Leave `region` unset so the SDK resolves it from the environment (`AWS_REGION` / `AWS_DEFAULT_REGION`), shared config, or the runtime. Leave `retryMode` unset, and set `'adaptive'` only under sustained throttling.
 
 ### Cancellation (`AbortSignal`)
 
