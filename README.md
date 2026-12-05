@@ -13,19 +13,19 @@ It supports full collection, streaming, and page-based batch processing, and it 
 - Collect all rows with `collect()` / `collectWith()` and metadata (`totalRows`, `pageCount`, `truncated`)
 - Stream rows lazily with `stream()` as an `AsyncGenerator`
 - Process rows per page with `processBatches()` without buffering the full result set
-- Cap output with collector `maxRows` (cumulative across pages; distinct from pager/parser `maxRows` on one `ResultSet`)
+- Cap output with collector `maxRows` (non-negative integer, cumulative across pages; `0` fetches nothing; distinct from pager/parser `maxRows` on one `ResultSet`)
 - Report progress with `onPage` during `collect()` / `collectWith()`, including `CollectionTruncation` when unread rows remain
 - Forward pager settings (`maxResults`, `queryResultType`, `parseResultSetOptions`) while keeping collector-only options separate
 - Cancel long-running work with `AbortSignal` (`CollectorOptions.signal`)
 - Rely on the injected `AthenaClient` for transient `GetQueryResults` retries (for example `maxAttempts`)
-- Typed collector errors (`AthenaQueryResultCollectorConcurrentUseError`, `AthenaQueryResultCollectorAbortError`)
+- Typed collector errors (`AthenaQueryResultCollectorConcurrentUseError`, `AthenaQueryResultCollectorAbortError`, `AthenaQueryResultCollectorInvalidMaxRowsError`)
 - Access the underlying pager via `getPager()` for advanced pagination or pager iterators
 
 ## How it works
 
 1. You pass an `AthenaClient` and optional `CollectorOptions` into `AthenaQueryResultCollector`.
 2. Collection APIs call [athena-query-result-pager](https://www.npmjs.com/package/athena-query-result-pager) via `forExecution(queryExecutionId)`, which sends paginated Athena `GetQueryResults` requests and parses each `ResultSet` with per-execution parser state.
-3. The collector applies `maxRows`, `onPage`, and `signal` across pages. Transient API retries stay on the client; this package does not add another retry loop.
+3. The collector applies `maxRows`, `onPage`, and `signal` across pages. `maxRows`, when set, must be a non-negative integer. `0` stops before any page fetch. Transient API retries stay on the client; this package does not add another retry loop.
 
 ## Installation
 
@@ -239,6 +239,7 @@ Cancellation also applies to `stream()` and `processBatches()`.
 
 | Class | `code` | `name` | When |
 | --- | --- | --- | --- |
+| `AthenaQueryResultCollectorInvalidMaxRowsError` | `INVALID_MAX_ROWS` | `AthenaQueryResultCollectorInvalidMaxRowsError` | `maxRows` is set and is not a non-negative integer |
 | `AthenaQueryResultCollectorConcurrentUseError` | `CONCURRENT_USE` | `AthenaQueryResultCollectorConcurrentUseError` | A second `collect` / `stream` / `processBatches` starts on a busy instance |
 | `AthenaQueryResultCollectorAbortError` | `ABORT` | `AbortError` | `CollectorOptions.signal` aborts, or an upstream abort (`name === 'AbortError'`) is normalized |
 
@@ -279,7 +280,7 @@ Only pager fields are forwarded to the internal `AthenaQueryResultPager` instanc
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `maxRows` | `number` | Cumulative row limit **across all pages** for `collect()` / `collectWith()` / `stream()` / `processBatches()` (unlimited if omitted). Distinct from pager/parser `maxRows`, which caps rows inside a single Athena `ResultSet` (one page) |
+| `maxRows` | `number` | Cumulative row limit **across all pages** for `collect()` / `collectWith()` / `stream()` / `processBatches()`. Non-negative integer. Omitted means unlimited. `0` fetches no pages: `collect()` / `collectWith()` return no rows, `pageCount` `0`, and `truncated: true`; `stream()` yields nothing; `processBatches()` does not call the batch processor. Distinct from pager/parser `maxRows`, which caps rows inside a single Athena `ResultSet` (one page) |
 | `onPage` | `(page: PageResult<T>, totalCollected: number, truncation: CollectionTruncation) => void \| Promise<void>` | Called after each fetched page in `collect()` / `collectWith()`, including the page that reaches `maxRows`. `page.rows` are the rows kept under the cap. `truncation` is `CollectionTruncation.Truncated` when unread rows remain, and `CollectionTruncation.NotTruncated` otherwise |
 | `signal` | `AbortSignal` | Cancel collection/streaming/batch loops and pending page-fetch waits (throws `AthenaQueryResultCollectorAbortError` with `name === 'AbortError'`) |
 
@@ -293,7 +294,7 @@ Only pager fields are forwarded to the internal `AthenaQueryResultPager` instanc
 
 ### Re-exported types and values
 
-The package re-exports `ParsedRow`, `RowParser`, `PageResult`, `PagerOptions`, `ParseResultSetOptions`, `HeaderRowDecision`, and `QueryResultType`, plus `AthenaQueryResultPager`, `AthenaQueryExecutionPager`, `CollectionTruncation`, collector errors `AthenaQueryResultCollectorError`, `AthenaQueryResultCollectorConcurrentUseError`, and `AthenaQueryResultCollectorAbortError`, and pager errors `AthenaQueryResultPagerError`, `AthenaQueryResultPagerInvalidMaxResultsError`, `AthenaQueryResultPagerEmptyQueryExecutionIdError`, and `AthenaQueryResultPagerConcurrentAccessError`.
+The package re-exports `ParsedRow`, `RowParser`, `PageResult`, `PagerOptions`, `ParseResultSetOptions`, `HeaderRowDecision`, and `QueryResultType`, plus `AthenaQueryResultPager`, `AthenaQueryExecutionPager`, `CollectionTruncation`, collector errors `AthenaQueryResultCollectorError`, `AthenaQueryResultCollectorConcurrentUseError`, `AthenaQueryResultCollectorAbortError`, and `AthenaQueryResultCollectorInvalidMaxRowsError`, and pager errors `AthenaQueryResultPagerError`, `AthenaQueryResultPagerInvalidMaxResultsError`, `AthenaQueryResultPagerEmptyQueryExecutionIdError`, and `AthenaQueryResultPagerConcurrentAccessError`.
 
 ## Requirements
 

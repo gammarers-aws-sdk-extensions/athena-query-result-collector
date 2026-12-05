@@ -71,3 +71,26 @@ export class AthenaQueryResultCollectorAbortError extends AthenaQueryResultColle
     Object.setPrototypeOf(this, AthenaQueryResultCollectorAbortError.prototype);
   }
 }
+
+/**
+ * Thrown when `maxRows` is set to a value that is not a non-negative integer.
+ *
+ * `maxRows` on the error is the rejected value. Omitted `maxRows` is unlimited and does not throw.
+ */
+export class AthenaQueryResultCollectorInvalidMaxRowsError extends AthenaQueryResultCollectorError {
+  override readonly name: string = 'AthenaQueryResultCollectorInvalidMaxRowsError';
+  readonly code = 'INVALID_MAX_ROWS' as const;
+  /**
+   * The rejected `maxRows` value.
+   */
+  readonly maxRows: number;
+
+  /**
+   * @param maxRows - Value that failed validation.
+   */
+  constructor(maxRows: number) {
+    super('maxRows must be a non-negative integer when specified.');
+    this.maxRows = maxRows;
+    Object.setPrototypeOf(this, AthenaQueryResultCollectorInvalidMaxRowsError.prototype);
+  }
+}

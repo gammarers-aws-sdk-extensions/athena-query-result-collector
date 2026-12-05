@@ -5,6 +5,7 @@ import {
   AthenaQueryResultCollectorError,
   AthenaQueryResultCollectorAbortError,
   AthenaQueryResultCollectorConcurrentUseError,
+  AthenaQueryResultCollectorInvalidMaxRowsError,
   AthenaQueryResultPagerError,
   AthenaQueryResultPagerInvalidMaxResultsError,
   CollectionTruncation,
@@ -108,6 +109,33 @@ describe('AthenaQueryResultCollector', () => {
       expect(MockAthenaQueryResultPager).toHaveBeenCalledWith(mockClient, {
         queryResultType: 'DATA_MANIFEST',
       });
+    });
+
+    it.each([
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ])('should reject maxRows %p before creating a pager', (maxRows) => {
+      const construct = () => new AthenaQueryResultCollector(mockClient, { maxRows });
+
+      expect(construct).toThrow(AthenaQueryResultCollectorInvalidMaxRowsError);
+
+      try {
+        construct();
+      } catch (error) {
+        expect(error).toBeInstanceOf(AthenaQueryResultCollectorError);
+        const invalid = error as AthenaQueryResultCollectorInvalidMaxRowsError;
+        expect(invalid.code).toBe('INVALID_MAX_ROWS');
+        expect(invalid.name).toBe('AthenaQueryResultCollectorInvalidMaxRowsError');
+        expect(invalid.message).toBe('maxRows must be a non-negative integer when specified.');
+        expect(invalid.maxRows).toEqual(maxRows);
+      }
+
+      expect(MockAthenaQueryResultPager).not.toHaveBeenCalled();
+      expect(mockForExecution).not.toHaveBeenCalled();
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
     });
   });
 
@@ -270,6 +298,67 @@ describe('AthenaQueryResultCollector', () => {
       expect(result.rows.map((r: ParsedRow) => r.i)).toEqual([1, 2]);
       expect(result.truncated).toBe(true);
       expect(result.pageCount).toBe(1);
+    });
+
+    it('should not fetch when maxRows is 0 in collect and report truncation', async () => {
+      mockFetchPageWith.mockResolvedValueOnce({
+        rows: [{ i: 1 }],
+        nextToken: 't',
+        rowCount: 1,
+      });
+
+      const onPage = jest.fn();
+      const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 0, onPage });
+      const result = await collector.collect(queryExecutionId);
+
+      expect(mockForExecution).not.toHaveBeenCalled();
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+      expect(onPage).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        rows: [],
+        totalRows: 0,
+        pageCount: 0,
+        truncated: true,
+      });
+    });
+
+    it('should not fetch when maxRows is 0 in collectWith', async () => {
+      mockFetchPageWith.mockResolvedValueOnce({
+        rows: [{ i: 1 }],
+        rowCount: 1,
+      });
+
+      const rowParser = jest.fn((row: ParsedRow) => row);
+      const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 0 });
+      const result = await collector.collectWith(queryExecutionId, rowParser);
+
+      expect(mockForExecution).not.toHaveBeenCalled();
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+      expect(rowParser).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        rows: [],
+        totalRows: 0,
+        pageCount: 0,
+        truncated: true,
+      });
+    });
+
+    it('should not fetch when maxRows is 0 in stream', async () => {
+      mockFetchPageWith.mockResolvedValueOnce({
+        rows: [{ v: 1 }],
+        nextToken: 't',
+        rowCount: 1,
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 0 });
+      const yielded: ParsedRow[] = [];
+      for await (const row of collector.stream(queryExecutionId, (r) => r)) {
+        yielded.push(row);
+      }
+
+      expect(yielded).toEqual([]);
+      expect(mockForExecution).not.toHaveBeenCalled();
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
     });
 
     it('should stop yielding when maxRows is exceeded in stream', async () => {
@@ -505,6 +594,7 @@ describe('AthenaQueryResultCollector', () => {
 
       const result = await collector.processBatches(queryExecutionId, (r) => r, batchProcessor);
 
+      expect(mockForExecution).not.toHaveBeenCalled();
       expect(mockFetchPageWith).not.toHaveBeenCalled();
       expect(batchProcessor).not.toHaveBeenCalled();
       expect(result).toEqual({ totalRows: 0, pageCount: 0 });

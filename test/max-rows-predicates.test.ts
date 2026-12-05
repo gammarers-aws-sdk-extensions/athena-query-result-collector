@@ -1,6 +1,7 @@
 import {
   isCollectionTruncated,
   isMaxRowsReached,
+  isValidMaxRows,
   pageFillsRowBudget,
   remainingRowBudget,
 } from '../src/core/max-rows-predicates';
@@ -35,6 +36,24 @@ describe('pageFillsRowBudget', () => {
     'returns $expected when pageRowCount=$pageRowCount remaining=$remaining',
     ({ pageRowCount, remaining, expected }) => {
       expect(pageFillsRowBudget(pageRowCount, remaining)).toBe(expected);
+    },
+  );
+});
+
+describe('isValidMaxRows', () => {
+  it.each([
+    { maxRows: undefined, expected: true },
+    { maxRows: 0, expected: true },
+    { maxRows: 1, expected: true },
+    { maxRows: -1, expected: false },
+    { maxRows: 1.5, expected: false },
+    { maxRows: Number.NaN, expected: false },
+    { maxRows: Number.POSITIVE_INFINITY, expected: false },
+    { maxRows: Number.NEGATIVE_INFINITY, expected: false },
+  ] as const)(
+    'returns $expected when maxRows=$maxRows',
+    ({ maxRows, expected }) => {
+      expect(isValidMaxRows(maxRows)).toBe(expected);
     },
   );
 });

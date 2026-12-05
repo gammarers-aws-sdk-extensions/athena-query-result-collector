@@ -9,6 +9,7 @@ export {
   AthenaQueryResultCollectorError,
   AthenaQueryResultCollectorAbortError,
   AthenaQueryResultCollectorConcurrentUseError,
+  AthenaQueryResultCollectorInvalidMaxRowsError,
   type CollectorErrorOptions,
 } from './core/errors';
 

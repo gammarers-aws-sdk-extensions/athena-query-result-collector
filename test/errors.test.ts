@@ -2,6 +2,7 @@ import {
   AthenaQueryResultCollectorError,
   AthenaQueryResultCollectorAbortError,
   AthenaQueryResultCollectorConcurrentUseError,
+  AthenaQueryResultCollectorInvalidMaxRowsError,
 } from '../src';
 
 describe('AthenaQueryResultCollectorError hierarchy', () => {
@@ -27,6 +28,18 @@ describe('AthenaQueryResultCollectorError hierarchy', () => {
     expect(error.code).toBe('ABORT');
     expect(error.message).toBe('timeout exceeded');
     expect(error.cause).toBe(cause);
+  });
+
+  it('makes AthenaQueryResultCollectorInvalidMaxRowsError a typed collector error', () => {
+    const error = new AthenaQueryResultCollectorInvalidMaxRowsError(-1);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(AthenaQueryResultCollectorError);
+    expect(error).toBeInstanceOf(AthenaQueryResultCollectorInvalidMaxRowsError);
+    expect(error.name).toBe('AthenaQueryResultCollectorInvalidMaxRowsError');
+    expect(error.code).toBe('INVALID_MAX_ROWS');
+    expect(error.maxRows).toBe(-1);
+    expect(error.message).toBe('maxRows must be a non-negative integer when specified.');
   });
 
   it('defaults AthenaQueryResultCollectorAbortError message to Aborted', () => {
