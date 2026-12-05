@@ -61,7 +61,7 @@ export enum CollectionTruncation {
  *
  * Transient API failures (throttling, 5xx, network errors) are retried by the injected
  * {@link AthenaClient} (for example `maxAttempts`). This collector does not add an
- * application-level retry loop on top of `GetQueryResults`.
+ * application-level retry loop on top of `GetQueryExecution` or `GetQueryResults`.
  */
 export interface CollectorOptions extends PagerOptions {
   /**
@@ -105,7 +105,8 @@ export interface CollectorOptions extends PagerOptions {
   /**
    * Optional `AbortSignal` to cancel long-running collection, streaming, or batch processing.
    *
-   * When aborted, the collector stops pagination loops and rejects pending page-fetch waits,
+   * When aborted, the collector stops the query-state wait and pagination loops, and rejects
+   * waits for in-flight `GetQueryExecution` and page fetches,
    * then throws {@link AthenaQueryResultCollectorAbortError}
    * (`name === 'AbortError'` for AbortSignal ecosystem compatibility).
    * In-flight HTTP requests are not cancelled unless the underlying pager or AWS SDK client
@@ -160,6 +161,31 @@ export interface CollectResult<T> extends CollectionCompletion {
 }
 
 /**
+ * Per-call settings for waiting until a query execution reaches `SUCCEEDED`.
+ *
+ * Passed to {@link AthenaQueryResultCollector.collect}, {@link AthenaQueryResultCollector.collectWith},
+ * {@link AthenaQueryResultCollector.stream}, and {@link AthenaQueryResultCollector.processBatches}.
+ */
+export interface QueryWaitOptions {
+  /**
+   * Maximum time to wait for `SUCCEEDED`, in milliseconds.
+   *
+   * `0` checks `GetQueryExecution` once and times out when the query is still `QUEUED` or `RUNNING`.
+   *
+   * @defaultValue 600000
+   */
+  waitTimeoutMs?: number;
+  /**
+   * Time between `GetQueryExecution` calls, in milliseconds.
+   *
+   * When less time remains than this interval, the collector waits only for the time that remains.
+   *
+   * @defaultValue 1000
+   */
+  waitIntervalMs?: number;
+}
+
+/**
  * Collects AWS Athena query results by paginating `GetQueryResults` through
  * {@link AthenaQueryResultPager}.
  *
@@ -189,31 +215,6 @@ export interface CollectResult<T> extends CollectionCompletion {
  * collector instances (sharing the same `AthenaClient` is fine). Direct pager use via
  * {@link AthenaQueryResultCollector.getPager} must also be serialized with collector operations.
  */
-/**
- * Per-call settings for waiting until a query execution reaches `SUCCEEDED`.
- *
- * Passed to {@link AthenaQueryResultCollector.collect}, {@link AthenaQueryResultCollector.collectWith},
- * {@link AthenaQueryResultCollector.stream}, and {@link AthenaQueryResultCollector.processBatches}.
- */
-export interface QueryWaitOptions {
-  /**
-   * Maximum time to wait for `SUCCEEDED`, in milliseconds.
-   *
-   * `0` checks `GetQueryExecution` once and times out when the query is still `QUEUED` or `RUNNING`.
-   *
-   * @defaultValue 600000
-   */
-  waitTimeoutMs?: number;
-  /**
-   * Time between `GetQueryExecution` calls, in milliseconds.
-   *
-   * When less time remains than this interval, the collector waits only for the time that remains.
-   *
-   * @defaultValue 1000
-   */
-  waitIntervalMs?: number;
-}
-
 export class AthenaQueryResultCollector {
 
   private readonly client: AthenaClient;
