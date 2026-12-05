@@ -48,6 +48,18 @@ const executionHandle = {
 
 const MockAthenaQueryResultPager = AthenaQueryResultPager as jest.MockedClass<typeof AthenaQueryResultPager>;
 
+const readStream = async (
+  generator: AsyncGenerator<ParsedRow>,
+): Promise<{ rows: ParsedRow[]; completion: unknown }> => {
+  const rows: ParsedRow[] = [];
+  let step = await generator.next();
+  while (!step.done) {
+    rows.push(step.value);
+    step = await generator.next();
+  }
+  return { rows, completion: step.value };
+};
+
 jest.mock('athena-query-result-pager', () => {
   const actual = jest.requireActual<typeof import('athena-query-result-pager')>('athena-query-result-pager');
   return {
@@ -359,6 +371,12 @@ describe('AthenaQueryResultCollector', () => {
       expect(yielded).toEqual([]);
       expect(mockForExecution).not.toHaveBeenCalled();
       expect(mockFetchPageWith).not.toHaveBeenCalled();
+
+      const { rows, completion } = await readStream(
+        collector.stream(queryExecutionId, (r) => r),
+      );
+      expect(rows).toEqual([]);
+      expect(completion).toEqual({ totalRows: 0, pageCount: 0, truncated: true });
     });
 
     it('should stop yielding when maxRows is exceeded in stream', async () => {
@@ -368,12 +386,11 @@ describe('AthenaQueryResultCollector', () => {
       });
 
       const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 2 });
-      const yielded: ParsedRow[] = [];
-      for await (const row of collector.stream(queryExecutionId, (r) => r)) {
-        yielded.push(row);
-      }
-      expect(yielded).toHaveLength(2);
-      expect(yielded).toEqual([{ v: 1 }, { v: 2 }]);
+      const { rows, completion } = await readStream(collector.stream(queryExecutionId, (r) => r));
+
+      expect(rows).toEqual([{ v: 1 }, { v: 2 }]);
+      expect(completion).toEqual({ totalRows: 2, pageCount: 1, truncated: true });
+      expect(mockFetchPageWith).toHaveBeenCalledTimes(1);
     });
 
     it('should break the loop when maxRows is reached in processBatches', async () => {
@@ -400,8 +417,7 @@ describe('AthenaQueryResultCollector', () => {
       expect(batches[0]).toHaveLength(2);
       expect(batches[1]).toHaveLength(1);
       expect(batches[1]).toEqual([{ a: 3 }]);
-      expect(result.totalRows).toBe(3);
-      expect(result.pageCount).toBe(2);
+      expect(result).toEqual({ totalRows: 3, pageCount: 2, truncated: true });
     });
   });
 
@@ -541,6 +557,77 @@ describe('AthenaQueryResultCollector', () => {
       expect(out).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
     });
 
+    it('should return completion metadata when stream finishes', async () => {
+      mockFetchPageWith
+        .mockResolvedValueOnce({
+          rows: [{ id: 1 }, { id: 2 }],
+          nextToken: 't',
+          rowCount: 2,
+        })
+        .mockResolvedValueOnce({
+          rows: [{ id: 3 }],
+          rowCount: 1,
+        });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const read = await readStream(collector.stream(queryExecutionId, (r) => r));
+
+      expect(read.rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+      expect(read.completion).toEqual({ totalRows: 3, pageCount: 2, truncated: false });
+    });
+
+    it('should report a stream that ends exactly at maxRows as not truncated', async () => {
+      mockFetchPageWith.mockResolvedValueOnce({
+        rows: [{ v: 1 }, { v: 2 }],
+        rowCount: 2,
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 2 });
+      const read = await readStream(collector.stream(queryExecutionId, (r) => r));
+
+      expect(read.rows).toEqual([{ v: 1 }, { v: 2 }]);
+      expect(read.completion).toEqual({ totalRows: 2, pageCount: 1, truncated: false });
+    });
+
+    it('should report a stream as truncated when maxRows is met and a continuation token remains', async () => {
+      mockFetchPageWith
+        .mockResolvedValueOnce({
+          rows: [{ v: 1 }, { v: 2 }],
+          nextToken: 't',
+          rowCount: 2,
+        })
+        .mockResolvedValueOnce({
+          rows: [{ v: 3 }],
+          rowCount: 1,
+        });
+
+      const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 2 });
+      const read = await readStream(collector.stream(queryExecutionId, (r) => r));
+
+      expect(read.rows).toEqual([{ v: 1 }, { v: 2 }]);
+      expect(read.completion).toEqual({ totalRows: 2, pageCount: 1, truncated: true });
+      expect(mockFetchPageWith).toHaveBeenCalledTimes(1);
+    });
+
+    it('should count an empty page in stream completion', async () => {
+      mockFetchPageWith
+        .mockResolvedValueOnce({
+          rows: [],
+          nextToken: 't',
+          rowCount: 0,
+        })
+        .mockResolvedValueOnce({
+          rows: [{ v: 1 }],
+          rowCount: 1,
+        });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const read = await readStream(collector.stream(queryExecutionId, (r) => r));
+
+      expect(read.rows).toEqual([{ v: 1 }]);
+      expect(read.completion).toEqual({ totalRows: 1, pageCount: 2, truncated: false });
+    });
+
     it('should call reset before stream execution', async () => {
       mockFetchPageWith.mockResolvedValueOnce({ rows: [], rowCount: 0 });
       const collector = new AthenaQueryResultCollector(mockClient);
@@ -577,8 +664,7 @@ describe('AthenaQueryResultCollector', () => {
         { pageIndex: 0, rows: [{ x: 'a' }] },
         { pageIndex: 1, rows: [{ x: 'b' }, { x: 'c' }] },
       ]);
-      expect(result.totalRows).toBe(3);
-      expect(result.pageCount).toBe(2);
+      expect(result).toEqual({ totalRows: 3, pageCount: 2, truncated: false });
     });
 
     it('should call reset before processBatches execution', async () => {
@@ -597,7 +683,19 @@ describe('AthenaQueryResultCollector', () => {
       expect(mockForExecution).not.toHaveBeenCalled();
       expect(mockFetchPageWith).not.toHaveBeenCalled();
       expect(batchProcessor).not.toHaveBeenCalled();
-      expect(result).toEqual({ totalRows: 0, pageCount: 0 });
+      expect(result).toEqual({ totalRows: 0, pageCount: 0, truncated: true });
+    });
+
+    it('should set truncated to false when processBatches ends exactly at maxRows', async () => {
+      mockFetchPageWith.mockResolvedValueOnce({
+        rows: [{ a: 1 }, { a: 2 }],
+        rowCount: 2,
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 2 });
+      const result = await collector.processBatches(queryExecutionId, (r) => r, () => {});
+
+      expect(result).toEqual({ totalRows: 2, pageCount: 1, truncated: false });
     });
   });
 
@@ -851,7 +949,7 @@ describe('AthenaQueryResultCollector', () => {
       const collector = new AthenaQueryResultCollector(mockClient);
       const stream = collector.stream(queryExecutionId, (row) => row);
       await stream.next();
-      await stream.return(undefined);
+      await expect(stream.return(undefined)).resolves.toMatchObject({ done: true, value: undefined });
 
       mockFetchPageWith.mockResolvedValueOnce({ rows: [], rowCount: 0 });
       await expect(collector.collect('other-id')).resolves.toBeDefined();
@@ -891,7 +989,8 @@ describe('AthenaQueryResultCollector', () => {
       );
 
       expect(batches).toHaveLength(1);
-      expect(result.totalRows).toBe(2);
+      expect(result).toEqual({ totalRows: 2, pageCount: 1, truncated: true });
+      expect(mockFetchPageWith).toHaveBeenCalledTimes(1);
     });
   });
 

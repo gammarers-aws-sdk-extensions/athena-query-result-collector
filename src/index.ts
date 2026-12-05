@@ -2,6 +2,7 @@ export {
   AthenaQueryResultCollector,
   CollectionTruncation,
   type CollectResult,
+  type CollectionCompletion,
   type CollectorOptions,
 } from './collector';
 

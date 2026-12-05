@@ -58,8 +58,9 @@ export interface CollectorOptions extends PagerOptions {
    * Must be a non-negative integer when set. `0` fetches no pages.
    * {@link AthenaQueryResultCollector.collect} and {@link AthenaQueryResultCollector.collectWith}
    * then return no rows, `pageCount` `0`, and `truncated: true`.
-   * {@link AthenaQueryResultCollector.stream} finishes without yielding.
-   * {@link AthenaQueryResultCollector.processBatches} does not call the batch processor.
+   * {@link AthenaQueryResultCollector.stream} finishes without yielding and returns
+   * {@link CollectionCompletion} with `truncated: true` and `pageCount` `0`.
+   * {@link AthenaQueryResultCollector.processBatches} does not call the batch processor and returns the same completion.
    *
    * @defaultValue Unlimited when omitted.
    */
@@ -96,6 +97,34 @@ export interface CollectorOptions extends PagerOptions {
 }
 
 /**
+ * Row-count metadata returned when a collector operation stops.
+ *
+ * Shared by {@link AthenaQueryResultCollector.collect}, {@link AthenaQueryResultCollector.collectWith},
+ * {@link AthenaQueryResultCollector.stream}, and {@link AthenaQueryResultCollector.processBatches}.
+ * `stream` yields rows first and returns this value from the generator.
+ * `for await` does not surface that return value.
+ */
+export interface CollectionCompletion {
+  /**
+   * Rows kept under `maxRows`.
+   * For {@link CollectResult}, this is `rows.length`.
+   */
+  totalRows: number;
+  /**
+   * Number of pages fetched from Athena before stopping.
+   * `0` when `maxRows` is `0`.
+   */
+  pageCount: number;
+  /**
+   * `true` when `maxRows` stopped the operation while unread rows remained:
+   * rows were dropped from the last page, or that page still had a continuation token.
+   * Also `true` when `maxRows` is `0`, because the cap stopped the operation before any page was fetched.
+   * `false` when the result set ended exactly at the cap, or when the cap was not reached.
+   */
+  truncated: boolean;
+}
+
+/**
  * Result of {@link AthenaQueryResultCollector.collect} or {@link AthenaQueryResultCollector.collectWith}.
  *
  * `rows` holds the full collected set in memory. For large result sets prefer
@@ -104,22 +133,12 @@ export interface CollectorOptions extends PagerOptions {
  *
  * @typeParam T - Row type produced by the collector or custom {@link RowParser}.
  */
-export interface CollectResult<T> {
+export interface CollectResult<T> extends CollectionCompletion {
   /**
    * All collected rows (possibly truncated when `maxRows` is set).
    * This array retains every collected row in memory.
    */
   rows: T[];
-  /** Same as `rows.length`. */
-  totalRows: number;
-  /** Number of pages fetched from Athena before stopping. */
-  pageCount: number;
-  /**
-   * `true` when `maxRows` stopped collection while unread rows remained:
-   * rows were dropped from the last page, or that page still had a continuation token.
-   * `false` when the result set ended exactly at the cap, or when the cap was not reached.
-   */
-  truncated: boolean;
 }
 
 /**
@@ -133,8 +152,8 @@ export interface CollectResult<T> {
  * (for example `maxAttempts`). This class does not wrap page fetches in an extra retry loop.
  *
  * {@link AthenaQueryResultCollector.stream} and {@link AthenaQueryResultCollector.processBatches}
- * paginate like the pager iterators (`iterateRows`, `iteratePagesWith`) by fetching pages through
- * collector abort checks and error normalization.
+ * paginate like the pager page iterators by fetching pages through
+ * collector abort checks and error normalization. Both return {@link CollectionCompletion}.
  *
  * Memory guidance: {@link AthenaQueryResultCollector.collect} and
  * {@link AthenaQueryResultCollector.collectWith} accumulate every row into an array and may
@@ -246,28 +265,6 @@ export class AthenaQueryResultCollector {
       yield page;
       nextToken = page.nextToken;
     } while (hasMorePages(nextToken));
-  }
-
-  /**
-   * Yields rows from {@link AthenaQueryResultCollector.iteratePages} without buffering
-   * the full result set.
-   *
-   * Same shape as {@link AthenaQueryExecutionPager.iterateRows}.
-   *
-   * @typeParam T - Output type produced by `rowParser`.
-   * @param execution - Execution-scoped pager handle from {@link AthenaQueryResultPager.forExecution}.
-   * @param rowParser - Converts each parsed row into `T`.
-   * @yields Successive `T` values in execution order.
-   */
-  private async *iterateRows<T>(
-    execution: AthenaQueryExecutionPager,
-    rowParser: RowParser<T>,
-  ): AsyncGenerator<T> {
-    for await (const page of this.iteratePages(execution, rowParser)) {
-      for (const row of page.rows) {
-        yield row;
-      }
-    }
   }
 
   /**
@@ -391,22 +388,29 @@ export class AthenaQueryResultCollector {
   /**
    * Lazily yields rows one at a time without buffering the full result set in memory.
    *
-   * Paginates like {@link AthenaQueryExecutionPager.iterateRows} via
-   * {@link AthenaQueryResultCollector.iterateRows}, adding
-   * {@link CollectorOptions.maxRows} and {@link CollectorOptions.signal} handling.
+   * Paginates like {@link AthenaQueryExecutionPager.iteratePagesWith} via
+   * {@link AthenaQueryResultCollector.iteratePages}, so the generator can tell a cap stop
+   * from the end of the result set. Adds {@link CollectorOptions.maxRows} and
+   * {@link CollectorOptions.signal} handling.
    *
    * Prefer this over {@link AthenaQueryResultCollector.collect} /
    * {@link AthenaQueryResultCollector.collectWith} when the result set may be large.
    * Only the current page is retained while iterating.
    *
    * Stops after {@link CollectorOptions.maxRows} rows when set. When `maxRows` is `0`,
-   * the generator finishes without fetching or yielding. Checks
-   * {@link CollectorOptions.signal} before each page fetch and before each yielded row.
+   * the generator finishes without fetching or yielding and returns a truncated completion.
+   * Checks {@link CollectorOptions.signal} before each page fetch and before each yielded row.
+   *
+   * `for await` does not surface the completion. Read {@link CollectionCompletion} from
+   * `next()` once `done` is `true`. A caller `return()` keeps the value it passed
+   * and does not receive this completion.
    *
    * @typeParam T - Output type produced by `rowParser`.
    * @param queryExecutionId - Athena query execution identifier.
    * @param rowParser - Converts each parsed row into `T`.
    * @yields Successive `T` values in execution order.
+   * @returns Async generator whose own return value is {@link CollectionCompletion}.
+   * The return value is `undefined` when the caller closes the generator with `return(undefined)`.
    * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts (`name === 'AbortError'`).
    * @throws {AthenaQueryResultCollectorConcurrentUseError} When another operation is already in flight.
    * @throws {Error} When page fetch fails. Intentional `Error` subclasses from the pager or
@@ -415,28 +419,44 @@ export class AthenaQueryResultCollector {
   async *stream<T>(
     queryExecutionId: string,
     rowParser: RowParser<T>,
-  ): AsyncGenerator<T> {
+  ): AsyncGenerator<T, CollectionCompletion | undefined> {
     this.beginOperation('stream');
-
-    let count = 0;
 
     try {
       if (isMaxRowsReached(0, this.options.maxRows)) {
-        return;
+        return { totalRows: 0, pageCount: 0, truncated: true };
       }
 
       const execution = this.pager.forExecution(queryExecutionId);
 
       this.ensureNotAborted();
 
-      for await (const row of this.iterateRows(execution, rowParser)) {
+      let totalRows = 0;
+      let pageCount = 0;
+
+      for await (const page of this.iteratePages(execution, rowParser)) {
         this.ensureNotAborted();
-        if (isMaxRowsReached(count, this.options.maxRows)) {
-          return;
+        pageCount++;
+
+        const remaining = remainingRowBudget(totalRows, this.options.maxRows);
+        const rowsToYield = remaining === undefined ? page.rows : page.rows.slice(0, remaining);
+
+        for (const row of rowsToYield) {
+          this.ensureNotAborted();
+          yield row;
+          totalRows++;
         }
-        yield row;
-        count++;
+
+        if (pageFillsRowBudget(page.rows.length, remaining)) {
+          return {
+            totalRows,
+            pageCount,
+            truncated: isCollectionTruncated(page.rows.length, remaining, page.nextToken),
+          };
+        }
       }
+
+      return { totalRows, pageCount, truncated: false };
     } finally {
       this.endOperation();
     }
@@ -455,13 +475,14 @@ export class AthenaQueryResultCollector {
    *
    * Respects {@link CollectorOptions.maxRows} across pages and checks
    * {@link CollectorOptions.signal} before each fetch and before invoking `batchProcessor`.
-   * When `maxRows` is `0`, no pages are fetched and `batchProcessor` is not called.
+   * When `maxRows` is `0`, no pages are fetched, `batchProcessor` is not called, and the
+   * completion is `truncated` with `pageCount` `0`.
    *
    * @typeParam T - Output type produced by `rowParser`.
    * @param queryExecutionId - Athena query execution identifier.
    * @param rowParser - Converts each parsed row into `T`.
    * @param batchProcessor - Receives the rows for one page and its zero-based index.
-   * @returns Total rows processed and number of pages handled.
+   * @returns {@link CollectionCompletion} for the pages that were processed.
    * @throws {AthenaQueryResultCollectorAbortError} When `AbortSignal` aborts (`name === 'AbortError'`).
    * @throws {AthenaQueryResultCollectorConcurrentUseError} When another operation is already in flight.
    * @throws {Error} When page fetch fails. Intentional `Error` subclasses from the pager or
@@ -471,29 +492,26 @@ export class AthenaQueryResultCollector {
     queryExecutionId: string,
     rowParser: RowParser<T>,
     batchProcessor: (rows: T[], pageIndex: number) => void | Promise<void>,
-  ): Promise<{ totalRows: number; pageCount: number }> {
+  ): Promise<CollectionCompletion> {
     this.beginOperation('processBatches');
-
-    let pageCount = 0;
-    let totalRows = 0;
 
     try {
       if (isMaxRowsReached(0, this.options.maxRows)) {
-        return { totalRows: 0, pageCount: 0 };
+        return { totalRows: 0, pageCount: 0, truncated: true };
       }
 
       const execution = this.pager.forExecution(queryExecutionId);
 
       this.ensureNotAborted();
 
+      let pageCount = 0;
+      let totalRows = 0;
+
       for await (const page of this.iteratePages(execution, rowParser)) {
         this.ensureNotAborted();
 
-        let rowsToProcess = page.rows;
         const remaining = remainingRowBudget(totalRows, this.options.maxRows);
-        if (remaining !== undefined) {
-          rowsToProcess = page.rows.slice(0, remaining);
-        }
+        const rowsToProcess = remaining === undefined ? page.rows : page.rows.slice(0, remaining);
 
         this.ensureNotAborted();
         await batchProcessor(rowsToProcess, pageCount);
@@ -501,12 +519,16 @@ export class AthenaQueryResultCollector {
         pageCount++;
         totalRows += rowsToProcess.length;
 
-        if (isMaxRowsReached(totalRows, this.options.maxRows)) {
-          break;
+        if (pageFillsRowBudget(page.rows.length, remaining)) {
+          return {
+            totalRows,
+            pageCount,
+            truncated: isCollectionTruncated(page.rows.length, remaining, page.nextToken),
+          };
         }
       }
 
-      return { totalRows, pageCount };
+      return { totalRows, pageCount, truncated: false };
     } finally {
       this.endOperation();
     }
