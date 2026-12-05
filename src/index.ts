@@ -4,6 +4,7 @@ export {
   type CollectResult,
   type CollectionCompletion,
   type CollectorOptions,
+  type QueryWaitOptions,
 } from './collector';
 
 export {
@@ -11,6 +12,11 @@ export {
   AthenaQueryResultCollectorAbortError,
   AthenaQueryResultCollectorConcurrentUseError,
   AthenaQueryResultCollectorInvalidMaxRowsError,
+  AthenaQueryResultCollectorInvalidWaitError,
+  AthenaQueryResultCollectorQueryCancelledError,
+  AthenaQueryResultCollectorQueryFailedError,
+  AthenaQueryResultCollectorQueryWaitTimeoutError,
+  AthenaQueryResultCollectorUnexpectedQueryStateError,
   type CollectorErrorOptions,
 } from './core/errors';
 

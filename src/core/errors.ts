@@ -94,3 +94,177 @@ export class AthenaQueryResultCollectorInvalidMaxRowsError extends AthenaQueryRe
     Object.setPrototypeOf(this, AthenaQueryResultCollectorInvalidMaxRowsError.prototype);
   }
 }
+
+const describeInvalidWait = (field: 'waitTimeoutMs' | 'waitIntervalMs'): string => {
+  if (field === 'waitTimeoutMs') {
+    return 'waitTimeoutMs must be an integer greater than or equal to 0.';
+  }
+
+  return 'waitIntervalMs must be an integer greater than or equal to 1.';
+};
+
+const describeObservedState = (state: string | undefined): string => {
+  if (state === undefined) {
+    return 'undefined';
+  }
+
+  return state;
+};
+
+const describeTerminalQuery = (
+  state: 'FAILED' | 'CANCELLED',
+  queryExecutionId: string,
+  stateChangeReason: string | undefined,
+): string => {
+  const base = `Query execution ${queryExecutionId} is ${state}, expected SUCCEEDED.`;
+  if (stateChangeReason === undefined || stateChangeReason.length === 0) {
+    return base;
+  }
+
+  return `${base} ${stateChangeReason}`;
+};
+
+/**
+ * Thrown when a per-call wait option is not a usable integer.
+ *
+ * `waitTimeoutMs` must be an integer greater than or equal to 0.
+ * `waitIntervalMs` must be an integer greater than or equal to 1.
+ */
+export class AthenaQueryResultCollectorInvalidWaitError extends AthenaQueryResultCollectorError {
+  override readonly name: string = 'AthenaQueryResultCollectorInvalidWaitError';
+  readonly code = 'INVALID_WAIT' as const;
+  /**
+   * The wait option that failed validation.
+   */
+  readonly field: 'waitTimeoutMs' | 'waitIntervalMs';
+
+  /**
+   * @param field - `waitTimeoutMs` or `waitIntervalMs`.
+   */
+  constructor(field: 'waitTimeoutMs' | 'waitIntervalMs') {
+    super(describeInvalidWait(field));
+    this.field = field;
+    Object.setPrototypeOf(this, AthenaQueryResultCollectorInvalidWaitError.prototype);
+  }
+}
+
+/**
+ * Thrown when Athena reports the query execution as `FAILED`.
+ */
+export class AthenaQueryResultCollectorQueryFailedError extends AthenaQueryResultCollectorError {
+  override readonly name: string = 'AthenaQueryResultCollectorQueryFailedError';
+  readonly code = 'QUERY_FAILED' as const;
+  /**
+   * Athena query execution identifier that failed.
+   */
+  readonly queryExecutionId: string;
+  /**
+   * Athena `StateChangeReason`, when Athena sent one.
+   */
+  readonly stateChangeReason: string | undefined;
+
+  /**
+   * @param queryExecutionId - Execution that failed.
+   * @param stateChangeReason - Athena reason, when present.
+   */
+  constructor(queryExecutionId: string, stateChangeReason: string | undefined) {
+    super(describeTerminalQuery('FAILED', queryExecutionId, stateChangeReason));
+    this.queryExecutionId = queryExecutionId;
+    this.stateChangeReason = stateChangeReason;
+    Object.setPrototypeOf(this, AthenaQueryResultCollectorQueryFailedError.prototype);
+  }
+}
+
+/**
+ * Thrown when Athena reports the query execution as `CANCELLED`.
+ */
+export class AthenaQueryResultCollectorQueryCancelledError extends AthenaQueryResultCollectorError {
+  override readonly name: string = 'AthenaQueryResultCollectorQueryCancelledError';
+  readonly code = 'QUERY_CANCELLED' as const;
+  /**
+   * Athena query execution identifier that was cancelled.
+   */
+  readonly queryExecutionId: string;
+  /**
+   * Athena `StateChangeReason`, when Athena sent one.
+   */
+  readonly stateChangeReason: string | undefined;
+
+  /**
+   * @param queryExecutionId - Execution that was cancelled.
+   * @param stateChangeReason - Athena reason, when present.
+   */
+  constructor(queryExecutionId: string, stateChangeReason: string | undefined) {
+    super(describeTerminalQuery('CANCELLED', queryExecutionId, stateChangeReason));
+    this.queryExecutionId = queryExecutionId;
+    this.stateChangeReason = stateChangeReason;
+    Object.setPrototypeOf(this, AthenaQueryResultCollectorQueryCancelledError.prototype);
+  }
+}
+
+/**
+ * Thrown when the query is still `QUEUED` or `RUNNING` after the wait timeout.
+ */
+export class AthenaQueryResultCollectorQueryWaitTimeoutError extends AthenaQueryResultCollectorError {
+  override readonly name: string = 'AthenaQueryResultCollectorQueryWaitTimeoutError';
+  readonly code = 'QUERY_WAIT_TIMEOUT' as const;
+  /**
+   * Athena query execution identifier that did not succeed in time.
+   */
+  readonly queryExecutionId: string;
+  /**
+   * Last `QueryExecution.Status.State` Athena returned.
+   */
+  readonly state: string | undefined;
+  /**
+   * Timeout that elapsed, in milliseconds.
+   */
+  readonly waitTimeoutMs: number;
+
+  /**
+   * @param queryExecutionId - Execution that was still in progress.
+   * @param state - Last observed state.
+   * @param waitTimeoutMs - Allowed wait, in milliseconds.
+   */
+  constructor(queryExecutionId: string, state: string | undefined, waitTimeoutMs: number) {
+    const actual = describeObservedState(state);
+    super(
+      `Query execution ${queryExecutionId} is ${actual}, expected SUCCEEDED within ${waitTimeoutMs} ms.`,
+    );
+    this.queryExecutionId = queryExecutionId;
+    this.state = state;
+    this.waitTimeoutMs = waitTimeoutMs;
+    Object.setPrototypeOf(this, AthenaQueryResultCollectorQueryWaitTimeoutError.prototype);
+  }
+}
+
+/**
+ * Thrown when Athena omits the query state or returns a state this collector does not wait on.
+ *
+ * `SUCCEEDED`, `FAILED`, `CANCELLED`, `QUEUED`, and `RUNNING` are the states this collector handles.
+ */
+export class AthenaQueryResultCollectorUnexpectedQueryStateError extends AthenaQueryResultCollectorError {
+  override readonly name: string = 'AthenaQueryResultCollectorUnexpectedQueryStateError';
+  readonly code = 'UNEXPECTED_QUERY_STATE' as const;
+  /**
+   * Athena query execution identifier whose state could not be handled.
+   */
+  readonly queryExecutionId: string;
+  /**
+   * `QueryExecution.Status.State` when Athena sent a string, otherwise `undefined`.
+   */
+  readonly state: string | undefined;
+
+  /**
+   * @param queryExecutionId - Execution whose state was missing or unrecognized.
+   * @param state - Observed state, or `undefined` when Athena omitted it.
+   */
+  constructor(queryExecutionId: string, state: string | undefined) {
+    super(
+      `Query execution ${queryExecutionId} is ${describeObservedState(state)}, expected SUCCEEDED.`,
+    );
+    this.queryExecutionId = queryExecutionId;
+    this.state = state;
+    Object.setPrototypeOf(this, AthenaQueryResultCollectorUnexpectedQueryStateError.prototype);
+  }
+}

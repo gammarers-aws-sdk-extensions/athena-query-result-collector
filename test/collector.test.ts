@@ -1,4 +1,4 @@
-import { AthenaClient } from '@aws-sdk/client-athena';
+import { AthenaClient, GetQueryExecutionCommand } from '@aws-sdk/client-athena';
 import { AthenaQueryResultPager } from 'athena-query-result-pager';
 import {
   AthenaQueryResultCollector,
@@ -6,6 +6,11 @@ import {
   AthenaQueryResultCollectorAbortError,
   AthenaQueryResultCollectorConcurrentUseError,
   AthenaQueryResultCollectorInvalidMaxRowsError,
+  AthenaQueryResultCollectorInvalidWaitError,
+  AthenaQueryResultCollectorQueryCancelledError,
+  AthenaQueryResultCollectorQueryFailedError,
+  AthenaQueryResultCollectorQueryWaitTimeoutError,
+  AthenaQueryResultCollectorUnexpectedQueryStateError,
   AthenaQueryResultPagerError,
   AthenaQueryResultPagerInvalidMaxResultsError,
   CollectionTruncation,
@@ -16,6 +21,7 @@ import { hasMorePages } from '../src/core/page-predicates';
 
 const mockFetchPageWith = jest.fn();
 const mockForExecution = jest.fn();
+const mockSend = jest.fn();
 
 const executionHandle = {
   fetchPageWith: mockFetchPageWith,
@@ -71,13 +77,21 @@ jest.mock('athena-query-result-pager', () => {
 });
 
 describe('AthenaQueryResultCollector', () => {
-  const mockClient = {} as AthenaClient;
+  const mockClient = { send: mockSend } as unknown as AthenaClient;
   const queryExecutionId = 'query-id-123';
 
   beforeEach(() => {
     // clearAllMocks does not reset mock implementations; we want isolation between tests
     mockFetchPageWith.mockReset();
     mockForExecution.mockReset();
+    mockSend.mockReset();
+    mockSend.mockResolvedValue({
+      QueryExecution: {
+        Status: {
+          State: 'SUCCEEDED',
+        },
+      },
+    });
     mockForExecution.mockImplementation(() => executionHandle);
     MockAthenaQueryResultPager.mockClear();
   });
@@ -323,6 +337,7 @@ describe('AthenaQueryResultCollector', () => {
       const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 0, onPage });
       const result = await collector.collect(queryExecutionId);
 
+      expect(mockSend).toHaveBeenCalledTimes(1);
       expect(mockForExecution).not.toHaveBeenCalled();
       expect(mockFetchPageWith).not.toHaveBeenCalled();
       expect(onPage).not.toHaveBeenCalled();
@@ -344,6 +359,7 @@ describe('AthenaQueryResultCollector', () => {
       const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 0 });
       const result = await collector.collectWith(queryExecutionId, rowParser);
 
+      expect(mockSend).toHaveBeenCalledTimes(1);
       expect(mockForExecution).not.toHaveBeenCalled();
       expect(mockFetchPageWith).not.toHaveBeenCalled();
       expect(rowParser).not.toHaveBeenCalled();
@@ -369,6 +385,7 @@ describe('AthenaQueryResultCollector', () => {
       }
 
       expect(yielded).toEqual([]);
+      expect(mockSend).toHaveBeenCalledTimes(1);
       expect(mockForExecution).not.toHaveBeenCalled();
       expect(mockFetchPageWith).not.toHaveBeenCalled();
 
@@ -680,6 +697,7 @@ describe('AthenaQueryResultCollector', () => {
 
       const result = await collector.processBatches(queryExecutionId, (r) => r, batchProcessor);
 
+      expect(mockSend).toHaveBeenCalledTimes(1);
       expect(mockForExecution).not.toHaveBeenCalled();
       expect(mockFetchPageWith).not.toHaveBeenCalled();
       expect(batchProcessor).not.toHaveBeenCalled();
@@ -696,6 +714,308 @@ describe('AthenaQueryResultCollector', () => {
       const result = await collector.processBatches(queryExecutionId, (r) => r, () => {});
 
       expect(result).toEqual({ totalRows: 2, pageCount: 1, truncated: false });
+    });
+  });
+
+  describe('query execution wait', () => {
+    const succeeded = {
+      QueryExecution: {
+        Status: {
+          State: 'SUCCEEDED',
+        },
+      },
+    };
+
+    it('should read GetQueryExecution before fetching pages', async () => {
+      const order: string[] = [];
+      mockSend.mockImplementation(() => {
+        order.push('send');
+        return Promise.resolve(succeeded);
+      });
+      mockFetchPageWith.mockImplementation(() => {
+        order.push('fetch');
+        return Promise.resolve({ rows: [{ i: 1 }], rowCount: 1 });
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const result = await collector.collect(queryExecutionId);
+
+      expect(order).toEqual(['send', 'fetch']);
+      expect(mockSend.mock.calls[0][0]).toBeInstanceOf(GetQueryExecutionCommand);
+      expect(mockSend.mock.calls[0][0].input).toEqual({ QueryExecutionId: queryExecutionId });
+      expect(result.rows).toEqual([{ i: 1 }]);
+    });
+
+    it('should keep checking QUEUED and RUNNING until the query succeeds', async () => {
+      mockSend
+        .mockResolvedValueOnce({
+          QueryExecution: { Status: { State: 'QUEUED' } },
+        })
+        .mockResolvedValueOnce({
+          QueryExecution: { Status: { State: 'RUNNING' } },
+        })
+        .mockResolvedValueOnce(succeeded);
+      mockFetchPageWith.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const started = Date.now();
+      await collector.collect(queryExecutionId, { waitIntervalMs: 20, waitTimeoutMs: 1000 });
+
+      expect(Date.now() - started).toBeLessThan(500);
+      expect(mockSend).toHaveBeenCalledTimes(3);
+      expect(mockFetchPageWith).toHaveBeenCalledTimes(1);
+    });
+
+    it('should sleep only the time remaining when the interval is longer than the timeout', async () => {
+      mockSend
+        .mockResolvedValueOnce({
+          QueryExecution: { Status: { State: 'RUNNING' } },
+        })
+        .mockResolvedValueOnce(succeeded);
+      mockFetchPageWith.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const started = Date.now();
+      await collector.collect(queryExecutionId, { waitIntervalMs: 5000, waitTimeoutMs: 40 });
+
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(mockSend).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      'collect',
+      'stream',
+      'processBatches',
+    ] as const)('should time out %s after one check when waitTimeoutMs is 0', async (method) => {
+      mockSend.mockResolvedValue({
+        QueryExecution: { Status: { State: 'RUNNING' } },
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const start = {
+        collect: () => collector.collect(queryExecutionId, { waitTimeoutMs: 0 }),
+        stream: () => collector.stream(queryExecutionId, (row) => row, { waitTimeoutMs: 0 }).next(),
+        processBatches: () => collector.processBatches(
+          queryExecutionId,
+          (row) => row,
+          () => undefined,
+          { waitTimeoutMs: 0 },
+        ),
+      }[method];
+
+      const error = await start().catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AthenaQueryResultCollectorQueryWaitTimeoutError);
+      const timeout = error as AthenaQueryResultCollectorQueryWaitTimeoutError;
+      expect(timeout.code).toBe('QUERY_WAIT_TIMEOUT');
+      expect(timeout.queryExecutionId).toBe(queryExecutionId);
+      expect(timeout.state).toBe('RUNNING');
+      expect(timeout.waitTimeoutMs).toBe(0);
+      expect(timeout.message).toBe(
+        `Query execution ${queryExecutionId} is RUNNING, expected SUCCEEDED within 0 ms.`,
+      );
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockForExecution).not.toHaveBeenCalled();
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it('should throw a failed-query error and skip page fetches', async () => {
+      mockSend.mockResolvedValueOnce({
+        QueryExecution: {
+          Status: {
+            State: 'FAILED',
+            StateChangeReason: 'SYNTAX_ERROR',
+          },
+        },
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const error = await collector.collect(queryExecutionId).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AthenaQueryResultCollectorQueryFailedError);
+      expect(error).toBeInstanceOf(AthenaQueryResultCollectorError);
+      const failed = error as AthenaQueryResultCollectorQueryFailedError;
+      expect(failed.code).toBe('QUERY_FAILED');
+      expect(failed.queryExecutionId).toBe(queryExecutionId);
+      expect(failed.stateChangeReason).toBe('SYNTAX_ERROR');
+      expect(failed.message).toBe(
+        `Query execution ${queryExecutionId} is FAILED, expected SUCCEEDED. SYNTAX_ERROR`,
+      );
+      expect(mockForExecution).not.toHaveBeenCalled();
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it('should throw a failed-query error without a reason when Athena omits StateChangeReason', async () => {
+      mockSend.mockResolvedValueOnce({
+        QueryExecution: { Status: { State: 'FAILED' } },
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient, { maxRows: 0 });
+      const error = await collector.collect(queryExecutionId).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AthenaQueryResultCollectorQueryFailedError);
+      const failed = error as AthenaQueryResultCollectorQueryFailedError;
+      expect(failed.stateChangeReason).toBeUndefined();
+      expect(failed.message).toBe(`Query execution ${queryExecutionId} is FAILED, expected SUCCEEDED.`);
+      expect(mockForExecution).not.toHaveBeenCalled();
+    });
+
+    it('should throw a cancelled-query error and skip page fetches', async () => {
+      mockSend.mockResolvedValueOnce({
+        QueryExecution: {
+          Status: {
+            State: 'CANCELLED',
+            StateChangeReason: 'User requested cancellation',
+          },
+        },
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const error = await collector.stream(queryExecutionId, (row) => row).next()
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AthenaQueryResultCollectorQueryCancelledError);
+      const cancelled = error as AthenaQueryResultCollectorQueryCancelledError;
+      expect(cancelled.code).toBe('QUERY_CANCELLED');
+      expect(cancelled.queryExecutionId).toBe(queryExecutionId);
+      expect(cancelled.stateChangeReason).toBe('User requested cancellation');
+      expect(cancelled.message).toBe(
+        `Query execution ${queryExecutionId} is CANCELLED, expected SUCCEEDED. User requested cancellation`,
+      );
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {},
+      { QueryExecution: {} },
+      { QueryExecution: { Status: {} } },
+    ])('should reject a missing query state without waiting %#', async (output) => {
+      mockSend.mockResolvedValueOnce(output);
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const error = await collector.collect(queryExecutionId, { waitTimeoutMs: 5_000 }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AthenaQueryResultCollectorUnexpectedQueryStateError);
+      const unexpected = error as AthenaQueryResultCollectorUnexpectedQueryStateError;
+      expect(unexpected.code).toBe('UNEXPECTED_QUERY_STATE');
+      expect(unexpected.state).toBeUndefined();
+      expect(unexpected.message).toBe(`Query execution ${queryExecutionId} is undefined, expected SUCCEEDED.`);
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it('should reject an unrecognized query state without waiting', async () => {
+      mockSend.mockResolvedValueOnce({
+        QueryExecution: { Status: { State: 'PENDING' } },
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const error = await collector.processBatches(
+        queryExecutionId,
+        (row) => row,
+        () => undefined,
+      ).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AthenaQueryResultCollectorUnexpectedQueryStateError);
+      const unexpected = error as AthenaQueryResultCollectorUnexpectedQueryStateError;
+      expect(unexpected.state).toBe('PENDING');
+      expect(unexpected.message).toBe(`Query execution ${queryExecutionId} is PENDING, expected SUCCEEDED.`);
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [{ waitTimeoutMs: -1 }, 'waitTimeoutMs', 'waitTimeoutMs must be an integer greater than or equal to 0.'],
+      [{ waitTimeoutMs: 1.5 }, 'waitTimeoutMs', 'waitTimeoutMs must be an integer greater than or equal to 0.'],
+      [{ waitTimeoutMs: Number.NaN }, 'waitTimeoutMs', 'waitTimeoutMs must be an integer greater than or equal to 0.'],
+      [{ waitIntervalMs: 0 }, 'waitIntervalMs', 'waitIntervalMs must be an integer greater than or equal to 1.'],
+      [{ waitIntervalMs: 1.2 }, 'waitIntervalMs', 'waitIntervalMs must be an integer greater than or equal to 1.'],
+      [
+        { waitTimeoutMs: -1, waitIntervalMs: 0 },
+        'waitTimeoutMs',
+        'waitTimeoutMs must be an integer greater than or equal to 0.',
+      ],
+    ] as const)('should reject invalid wait options %j', async (waitOptions, field, message) => {
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const error = await collector.collectWith(
+        queryExecutionId,
+        (row) => row,
+        waitOptions,
+      ).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AthenaQueryResultCollectorInvalidWaitError);
+      const invalid = error as AthenaQueryResultCollectorInvalidWaitError;
+      expect(invalid.code).toBe('INVALID_WAIT');
+      expect(invalid.field).toBe(field);
+      expect(invalid.message).toBe(message);
+      expect(mockSend).not.toHaveBeenCalled();
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it('should rethrow GetQueryExecution errors unchanged', async () => {
+      const sdkError = new Error('Query execution not found');
+      sdkError.name = 'InvalidRequestException';
+      mockSend.mockRejectedValueOnce(sdkError);
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+
+      await expect(collector.collect(queryExecutionId)).rejects.toBe(sdkError);
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it('should wrap a non-Error GetQueryExecution rejection', async () => {
+      mockSend.mockRejectedValueOnce('athena down');
+
+      const collector = new AthenaQueryResultCollector(mockClient);
+      const error = await collector.collect(queryExecutionId).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe('athena down');
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it('should abort while GetQueryExecution is in flight', async () => {
+      const controller = new AbortController();
+      mockSend.mockImplementation(() => new Promise(() => undefined));
+
+      const collector = new AthenaQueryResultCollector(mockClient, { signal: controller.signal });
+      const pending = collector.collect(queryExecutionId);
+      await Promise.resolve();
+      controller.abort();
+
+      await expect(pending).rejects.toBeInstanceOf(AthenaQueryResultCollectorAbortError);
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
+    });
+
+    it('should finish the wait interval when a signal is attached and the query succeeds', async () => {
+      const controller = new AbortController();
+      mockSend
+        .mockResolvedValueOnce({
+          QueryExecution: { Status: { State: 'QUEUED' } },
+        })
+        .mockResolvedValueOnce(succeeded);
+      mockFetchPageWith.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+
+      const collector = new AthenaQueryResultCollector(mockClient, { signal: controller.signal });
+      await collector.collect(queryExecutionId, { waitIntervalMs: 10, waitTimeoutMs: 1000 });
+
+      expect(controller.signal.aborted).toBe(false);
+      expect(mockSend).toHaveBeenCalledTimes(2);
+      expect(mockFetchPageWith).toHaveBeenCalledTimes(1);
+    });
+
+    it('should abort during the wait between GetQueryExecution calls', async () => {
+      const controller = new AbortController();
+      mockSend.mockResolvedValue({
+        QueryExecution: { Status: { State: 'RUNNING' } },
+      });
+
+      const collector = new AthenaQueryResultCollector(mockClient, { signal: controller.signal });
+      const pending = collector.collect(queryExecutionId, { waitIntervalMs: 50, waitTimeoutMs: 500 });
+      setTimeout(() => controller.abort(), 10);
+
+      await expect(pending).rejects.toBeInstanceOf(AthenaQueryResultCollectorAbortError);
+      expect(mockFetchPageWith).not.toHaveBeenCalled();
     });
   });
 
@@ -790,6 +1110,7 @@ describe('AthenaQueryResultCollector', () => {
       expect(error).toBeInstanceOf(AthenaQueryResultCollectorError);
       expect((error as AthenaQueryResultCollectorAbortError).name).toBe('AbortError');
       expect((error as AthenaQueryResultCollectorAbortError).code).toBe('ABORT');
+      expect(mockSend).not.toHaveBeenCalled();
       expect(mockFetchPageWith).not.toHaveBeenCalled();
     });
 
@@ -810,12 +1131,19 @@ describe('AthenaQueryResultCollector', () => {
         resolveFetch = resolve;
       });
 
-      mockFetchPageWith.mockReturnValueOnce(pendingFetch);
+      let markFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => {
+        markFetchStarted = resolve;
+      });
+      mockFetchPageWith.mockImplementationOnce(() => {
+        markFetchStarted();
+        return pendingFetch;
+      });
 
       const collector = new AthenaQueryResultCollector(mockClient, { signal: controller.signal });
       const collectPromise = collector.collect(queryExecutionId);
 
-      await Promise.resolve();
+      await fetchStarted;
       controller.abort();
 
       await expect(collectPromise).rejects.toMatchObject({ name: 'AbortError' });
